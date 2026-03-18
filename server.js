@@ -35,19 +35,13 @@ const ROLES = {
   LOCUITOR: 'locuitor',
 };
 
+// Night sequence - no timers, each advances when action done
+// Executor is parallel (anytime during night)
+// Night ends when boschetar finishes
+const NIGHT_SEQUENCE = ['doctor', 'fisc', 'critic', 'mafia', 'boschetar'];
+
 const MAFIA_ROLES = [ROLES.DON, ROLES.SEBASTIAN, ROLES.MAFIOT];
 function isMafia(role) { return MAFIA_ROLES.includes(role); }
-
-// Night sequence order
-const NIGHT_SEQUENCE = [
-  { role: ROLES.DOCTOR,    duration: 30000,  phase: 'doctor' },
-  { role: ROLES.FISC,      duration: 30000,  phase: 'fisc' },
-  { role: ROLES.CRITIC,    duration: 60000,  phase: 'critic' },
-  // critic_answer handled separately (25s for target)
-  { role: null,            duration: 60000,  phase: 'mafia' },
-  { role: ROLES.BOSCHETAR, duration: 20000,  phase: 'boschetar' },
-  { role: ROLES.EXECUTOR,  duration: 15000,  phase: 'executor_send' },
-];
 
 function createRoom(code) {
   return {
@@ -56,33 +50,24 @@ function createRoom(code) {
     phase: 'lobby',
     moderatorId: null,
     dayNumber: 0,
-    // Day voting
     votes: new Map(),
-    advocateId: null,        // first advocate to press defend
-    advocateMessage: '',
-    advocateRatings: new Map(), // playerId -> rating
-    advocateBlocked: new Map(), // playerId -> roundsBlocked
-    judgeVotes: new Map(),   // playerId -> 'like'|'dislike'
+    advocateId: null,
+    advocateRatings: new Map(),
+    advocateBlocked: new Map(),
+    judgeVotes: new Map(),
     defendingPlayerId: null,
-    // Night state
-    nightPhaseIndex: -1,
-    nightTimer: null,
+    nightPhase: null,
     nightActions: new Map(),
-    criticQuestion: null,    // { question, correctAnswer, targetId, askedBy }
+    criticQuestion: null,
     criticAnswered: false,
-    executorRequest: null,   // { targetId, message, requesterId }
-    executorTimer: null,
-    // Day chat log
+    executorRequest: null,
+    executorAccepted: false,
     dayLog: [],
-    // Night result
-    nightResult: {},
-    // Status effects
-    fiscTargetId: null,      // muted for night+day
+    fiscTargetId: null,
     mutedThisDay: new Set(),
-    // Critic color tracking: criticId -> Map(playerId -> 'green'|'red')
     criticColors: new Map(),
-    // Boschetar result
-    boschetarVisit: null,    // { vagrantId, visitedId, sawVisitor: bool, visitorName, visitorRole }
+    boschetarVisit: null,
+    nightDone: new Set(), // tracks who finished their night action
   };
 }
 
@@ -96,13 +81,10 @@ function shuffle(arr) {
 
 function assignRoles(n) {
   const roles = [];
-  // Avocatii sunt neutri permanenti - nu intra in floor(n/3)
-  // Calculam mafia din n-2 (fara cei 2 avocati)
   const mafiaTotal = Math.floor((n - 2) / 3);
   roles.push(ROLES.DON);
   roles.push(ROLES.SEBASTIAN);
   for (let i = 2; i < mafiaTotal; i++) roles.push(ROLES.MAFIOT);
-  // Roluri speciale fixe
   roles.push(ROLES.CRITIC);
   roles.push(ROLES.AVOCAT);
   roles.push(ROLES.AVOCAT);
@@ -110,7 +92,6 @@ function assignRoles(n) {
   roles.push(ROLES.FISC);
   roles.push(ROLES.BOSCHETAR);
   roles.push(ROLES.EXECUTOR);
-  // Restul = Locuitori Literari-Pasnici
   while (roles.length < n) roles.push(ROLES.LOCUITOR);
   while (roles.length > n) {
     const idx = roles.lastIndexOf(ROLES.LOCUITOR);
@@ -130,7 +111,7 @@ function broadcast(room, message, excludeId = null) {
 
 function sendTo(player, message) {
   if (player && player.ws && player.ws.readyState === WebSocket.OPEN) {
-    player.ws.send(JSON.stringify({ ...message }));
+    player.ws.send(JSON.stringify(message));
   }
 }
 
@@ -141,9 +122,12 @@ function sendToId(room, playerId, message) {
 
 function getPublicPlayers(room) {
   return Array.from(room.players.values()).map(p => ({
-    id: p.id, name: p.name, alive: p.alive,
+    id: p.id,
+    name: p.name,
+    alive: p.alive,
     isModerator: p.id === room.moderatorId,
-    muted: room.mutedThisDay.has(p.id),
+    muted: room.mutedThisDay && room.mutedThisDay.has(p.id),
+    role: p.role, // always send role (moderator uses this)
   }));
 }
 
@@ -155,9 +139,8 @@ function getMafiaTeam(room) {
 
 function checkWin(room) {
   const alive = Array.from(room.players.values()).filter(p => p.alive && p.id !== room.moderatorId);
-  // Avocatii sunt neutri - nu intra in conditia de castig
   const aliveMafia = alive.filter(p => isMafia(p.role));
-  const aliveGood = alive.filter(p => !isMafia(p.role) && p.role !== 'avocat');
+  const aliveGood = alive.filter(p => !isMafia(p.role) && p.role !== ROLES.AVOCAT);
   if (aliveMafia.length === 0) return 'citizens';
   if (aliveMafia.length >= aliveGood.length) return 'mafia';
   return null;
@@ -165,12 +148,10 @@ function checkWin(room) {
 
 function endGame(room, winner) {
   room.phase = 'ended';
-  clearNightTimers(room);
   const allPlayers = Array.from(room.players.values()).map(p => ({
     id: p.id, name: p.name, role: p.role, alive: p.alive,
     advocateRating: room.advocateRatings.get(p.id) || 0,
   }));
-  // Best advocate
   let bestAdvocate = null, bestRating = -1;
   allPlayers.forEach(p => {
     if (p.role === ROLES.AVOCAT && p.advocateRating > bestRating) {
@@ -180,121 +161,94 @@ function endGame(room, winner) {
   broadcast(room, { type: 'game_ended', winner, players: allPlayers, bestAdvocate });
 }
 
-function clearNightTimers(room) {
-  if (room.nightTimer) { clearTimeout(room.nightTimer); room.nightTimer = null; }
-  if (room.executorTimer) { clearTimeout(room.executorTimer); room.executorTimer = null; }
-}
-
-function addDayLog(room, message) {
-  room.dayLog.push(message);
-  broadcast(room, { type: 'day_log', message });
-}
-
-// ===== NIGHT SEQUENCE =====
+// ===== NIGHT SEQUENCE (no timers) =====
 function startNight(room) {
   room.phase = 'night';
-  room.nightPhaseIndex = -1;
+  room.nightPhase = null;
   room.nightActions.clear();
+  room.nightDone.clear();
   room.criticQuestion = null;
   room.criticAnswered = false;
   room.executorRequest = null;
+  room.executorAccepted = false;
   room.boschetarVisit = null;
   room.fiscTargetId = null;
-  room.nightResult = {};
 
   broadcast(room, { type: 'night_started', dayNumber: room.dayNumber, players: getPublicPlayers(room) });
 
-  // Executor writes from start of night (parallel)
+  // Notify executor they can write anytime
   const executor = Array.from(room.players.values()).find(p => p.role === ROLES.EXECUTOR && p.alive);
-  if (executor) {
-    sendTo(executor, { type: 'night_executor_write', duration: getSequenceTotalDuration(room) });
+  if (executor) sendTo(executor, { type: 'executor_can_write' });
+
+  advanceNight(room);
+}
+
+function advanceNight(room) {
+  const phases = NIGHT_SEQUENCE;
+  let nextPhase = null;
+
+  if (!room.nightPhase) {
+    nextPhase = getNextActivePhase(room, null);
+  } else {
+    const idx = phases.indexOf(room.nightPhase);
+    nextPhase = getNextActivePhase(room, idx);
   }
 
-  advanceNightSequence(room);
-}
-
-function getSequenceTotalDuration(room) {
-  // sum of all phases
-  return NIGHT_SEQUENCE.reduce((sum, s) => sum + s.duration, 0) + 25000; // +25s for critic answer
-}
-
-function advanceNightSequence(room) {
-  room.nightPhaseIndex++;
-  if (room.nightPhaseIndex >= NIGHT_SEQUENCE.length) {
+  if (!nextPhase) {
+    // All phases done - resolve night
     resolveNight(room);
     return;
   }
-  const step = NIGHT_SEQUENCE[room.nightPhaseIndex];
 
-  // Skip if no alive player with this role (except mafia phase)
-  if (step.role !== null) {
-    const hasPlayer = Array.from(room.players.values()).some(p => p.role === step.role && p.alive);
-    if (!hasPlayer) { advanceNightSequence(room); return; }
-  }
-  if (step.phase === 'mafia') {
-    const hasMafia = Array.from(room.players.values()).some(p => isMafia(p.role) && p.alive);
-    if (!hasMafia) { advanceNightSequence(room); return; }
-  }
+  room.nightPhase = nextPhase;
 
-  // Notify active player(s)
+  // Notify all players of current phase
   room.players.forEach(p => {
     if (!p.alive || p.id === room.moderatorId) return;
-    const isActive = step.role ? p.role === step.role : isMafia(p.role);
-    sendTo(p, {
-      type: 'night_your_turn',
-      phase: step.phase,
-      active: isActive,
-      duration: step.duration,
-    });
+    const isActive = isActiveInPhase(p.role, nextPhase);
+    sendTo(p, { type: 'night_phase', phase: nextPhase, active: isActive });
   });
 
-  // Moderator sees current phase
+  // Notify moderator
   const mod = room.players.get(room.moderatorId);
-  if (mod) sendTo(mod, { type: 'night_phase_update', phase: step.phase, duration: step.duration });
-
-  room.nightTimer = setTimeout(() => {
-    // Auto-advance if no action
-    if (step.phase === 'critic') {
-      // After critic timer, if question was sent, wait for answer (25s)
-      if (room.criticQuestion && !room.criticAnswered) {
-        startCriticAnswerTimer(room);
-      } else {
-        advanceNightSequence(room);
-      }
-    } else {
-      advanceNightSequence(room);
-    }
-  }, step.duration);
+  if (mod) sendTo(mod, { type: 'night_phase', phase: nextPhase, active: false });
 }
 
-function startCriticAnswerTimer(room) {
-  const target = room.players.get(room.criticQuestion.targetId);
-  if (target) {
-    sendTo(target, { type: 'critic_question', question: room.criticQuestion.question, duration: 25000 });
+function getNextActivePhase(room, currentIdx) {
+  const phases = NIGHT_SEQUENCE;
+  const start = currentIdx === null ? 0 : currentIdx + 1;
+  for (let i = start; i < phases.length; i++) {
+    const phase = phases[i];
+    const hasPlayer = Array.from(room.players.values()).some(p =>
+      p.alive && isActiveInPhase(p.role, phase)
+    );
+    if (hasPlayer) return phase;
   }
-  room.nightTimer = setTimeout(() => {
-    // Auto answer with wrong if no response
-    if (!room.criticAnswered) {
-      processCriticAnswer(room, room.criticQuestion.targetId, null); // null = no answer = random
-    }
-    advanceNightSequence(room);
-  }, 25000);
+  return null;
+}
+
+function isActiveInPhase(role, phase) {
+  switch (phase) {
+    case 'doctor': return role === ROLES.DOCTOR;
+    case 'fisc': return role === ROLES.FISC;
+    case 'critic': return role === ROLES.CRITIC;
+    case 'mafia': return isMafia(role);
+    case 'boschetar': return role === ROLES.BOSCHETAR;
+    default: return false;
+  }
 }
 
 function processCriticAnswer(room, playerId, answer) {
   if (!room.criticQuestion) return;
   room.criticAnswered = true;
   const correct = answer === room.criticQuestion.correctAnswer;
-  // Apply fisc/doctor/sebastian effects
   let finalResult = correct;
-  if (room.fiscTargetId === playerId) finalResult = false; // fisc overrides to wrong
-  // Doctor protection: if doctor saved this player, answer is correct
-  const doctorSaved = room.nightActions.get('doctor_saved');
-  if (doctorSaved === playerId) finalResult = true;
-  // Sebastian: if sebastian targeted this player (give correct to mafioso or wrong to outsider)
-  // handled when sebastian action is stored
 
-  // Store for critic to see
+  // Fisc overrides to wrong
+  if (room.fiscTargetId === playerId) finalResult = false;
+  // Doctor protection -> correct
+  if (room.nightActions.get('doctor_saved') === playerId) finalResult = true;
+
   const criticPlayer = Array.from(room.players.values()).find(p => p.role === ROLES.CRITIC);
   if (criticPlayer) {
     if (!room.criticColors.has(criticPlayer.id)) room.criticColors.set(criticPlayer.id, new Map());
@@ -304,52 +258,29 @@ function processCriticAnswer(room, playerId, answer) {
 }
 
 function resolveNight(room) {
-  clearNightTimers(room);
   const actions = room.nightActions;
   const killedThisNight = new Set();
 
-  // Doctor save
   const doctorSavedId = actions.get('doctor_saved');
-
-  // Fisc target
   const fiscTargetId = room.fiscTargetId;
-  if (fiscTargetId) {
-    room.mutedThisDay.add(fiscTargetId);
-  }
+  if (fiscTargetId) room.mutedThisDay.add(fiscTargetId);
 
   // Mafia kill vote
   const killVotes = new Map();
   actions.forEach((val, key) => {
-    if (key.startsWith('mafia_kill_')) {
-      killVotes.set(val, (killVotes.get(val) || 0) + 1);
-    }
+    if (key.startsWith('mafia_kill_')) killVotes.set(val, (killVotes.get(val) || 0) + 1);
   });
   let mafiaKillTarget = null, maxKV = 0;
   killVotes.forEach((v, tid) => { if (v > maxKV) { maxKV = v; mafiaKillTarget = tid; } });
 
-  // Don takes blame for boschetar
   const don = Array.from(room.players.values()).find(p => p.role === ROLES.DON && p.alive);
 
   // Boschetar
   if (room.boschetarVisit) {
     const { vagrantId, visitedId } = room.boschetarVisit;
-    // Find who visited visitedId this night
     let visitorFound = null;
-    actions.forEach((val, key) => {
-      if (val === visitedId && key !== `mafia_kill_${vagrantId}`) {
-        // find player by action key
-        room.players.forEach(p => {
-          if (!isMafia(p.role) && actions.get(`visit_${p.id}`) === visitedId) visitorFound = p;
-        });
-        // For mafia kill: show don if don alive
-        if (key.startsWith('mafia_kill_') && mafiaKillTarget === visitedId) {
-          visitorFound = don || { name: 'Necunoscut', role: 'mafiot' };
-        }
-      }
-    });
-    // Check if mafia killed visitedId
-    if (mafiaKillTarget === visitedId && mafiaKillTarget !== doctorSavedId) {
-      visitorFound = don || { name: 'Mafiotul', role: 'mafiot' };
+    if (mafiaKillTarget === visitedId) {
+      visitorFound = don || { name: 'Mafia', role: 'mafiot' };
     }
     const vagrant = room.players.get(vagrantId);
     if (vagrant) {
@@ -364,70 +295,58 @@ function resolveNight(room) {
     }
   }
 
-  // Executor
+  // Executor kill (if accepted before boschetar finished)
   let executorKilled = null;
-  if (room.executorRequest) {
+  if (room.executorRequest && room.executorAccepted) {
     const { targetId } = room.executorRequest;
-    // Check if critic or moderator accepted
-    const criticAccepted = actions.get('executor_critic_accept');
-    const modAccepted = actions.get('executor_mod_accept');
-    if (criticAccepted || modAccepted) {
-      const target = room.players.get(targetId);
-      // Avocatii nu pot fi eliminati nici de executor
-      if (target && target.alive && targetId !== doctorSavedId && target.role !== 'avocat') {
-        target.alive = false;
-        killedThisNight.add(targetId);
-        executorKilled = { id: target.id, name: target.name, role: target.role };
-      }
+    const target = room.players.get(targetId);
+    if (target && target.alive && targetId !== doctorSavedId && target.role !== ROLES.AVOCAT) {
+      target.alive = false;
+      killedThisNight.add(targetId);
+      executorKilled = { id: target.id, name: target.name, role: target.role };
     }
   }
 
-  // Apply mafia kill
+  // Mafia kill - avocatii nu pot fi ucisi
   let mafiaKilled = null;
   if (mafiaKillTarget && mafiaKillTarget !== doctorSavedId && !killedThisNight.has(mafiaKillTarget)) {
     const target = room.players.get(mafiaKillTarget);
-    // Avocatii nu pot fi omorati
-    if (target && target.alive && target.role !== 'avocat') {
+    if (target && target.alive && target.role !== ROLES.AVOCAT) {
       target.alive = false;
       killedThisNight.add(mafiaKillTarget);
       mafiaKilled = { id: target.id, name: target.name, role: target.role };
     }
   }
 
-  // Build day log messages
+  // Build day log
   room.dayLog = [];
-  const logEntries = [];
-
   const critic = Array.from(room.players.values()).find(p => p.role === ROLES.CRITIC && p.alive);
   const doctor = Array.from(room.players.values()).find(p => p.role === ROLES.DOCTOR && p.alive);
   const fisc = Array.from(room.players.values()).find(p => p.role === ROLES.FISC && p.alive);
   const boschetar = Array.from(room.players.values()).find(p => p.role === ROLES.BOSCHETAR && p.alive);
   const executorP = Array.from(room.players.values()).find(p => p.role === ROLES.EXECUTOR && p.alive);
 
-  if (doctor && actions.get('doctor_saved')) logEntries.push('Doctorul Lingvist-Literar a salvat pe cineva în această noapte.');
-  if (fisc && fiscTargetId) logEntries.push('Fiscul Lingvist-Literar și-a făcut datoria în această noapte.');
-  if (critic && room.criticQuestion) logEntries.push('Criticul Lingvist-Literar a depus întrebarea.');
-  logEntries.push('Mafia Literară a acționat în umbră.');
+  if (doctor && actions.get('doctor_saved')) room.dayLog.push('Doctorul Lingvist-Literar a salvat pe cineva în această noapte.');
+  if (fisc && fiscTargetId) room.dayLog.push('Fiscul Lingvist-Literar și-a făcut datoria în această noapte.');
+  if (critic && room.criticQuestion) room.dayLog.push('Criticul Lingvist-Literar a depus întrebarea.');
+  room.dayLog.push('Mafia Literară a acționat în umbră.');
   if (boschetar) {
-    if (room.boschetarVisit?.sawVisitor) logEntries.push('Boschetarul Lingvist-Literar a venit cu gânduri grele acasă.');
-    else logEntries.push('Boschetarul Lingvist-Literar a venit cu o carte acasă.');
+    room.dayLog.push(room.boschetarVisit?.sawVisitor
+      ? 'Boschetarul Lingvist-Literar a venit cu gânduri grele acasă.'
+      : 'Boschetarul Lingvist-Literar a venit cu o carte acasă.');
   }
-  if (executorP && room.executorRequest) logEntries.push('Executorul Lingvist-Literar a trimis o cerere în această noapte.');
+  if (executorP && room.executorRequest) room.dayLog.push('Executorul Lingvist-Literar a trimis o cerere în această noapte.');
+  if (mafiaKilled) room.dayLog.push(`${mafiaKilled.name} a fost eliminat în această noapte.`);
+  else if (!executorKilled) room.dayLog.push('Orașul a dormit liniștit.');
+  if (executorKilled) room.dayLog.push(`${executorKilled.name} a fost executat în această noapte.`);
 
-  if (mafiaKilled) logEntries.push(`${mafiaKilled.name} a fost eliminat în această noapte.`);
-  else if (!executorKilled) logEntries.push('Orașul a dormit liniștit.');
-  if (executorKilled) logEntries.push(`${executorKilled.name} a fost executat în această noapte.`);
-
-  room.dayLog = logEntries;
   room.phase = 'day';
   room.dayNumber++;
   room.votes.clear();
   room.judgeVotes.clear();
   room.advocateId = null;
-  room.advocateMessage = '';
   room.defendingPlayerId = null;
 
-  // Unblock advocates
   room.advocateBlocked.forEach((rounds, id) => {
     if (rounds > 0) room.advocateBlocked.set(id, rounds - 1);
   });
@@ -443,18 +362,17 @@ function resolveNight(room) {
     mafiaKilled,
     executorKilled,
     mutedPlayers: Array.from(room.mutedThisDay),
-    criticColors: room.criticColors.size > 0 ? Object.fromEntries(
+    criticColors: Object.fromEntries(
       Array.from(room.criticColors.entries()).map(([k, v]) => [k, Object.fromEntries(v)])
-    ) : {},
+    ),
   });
 }
 
-// ===== VOTE / JUDGE =====
 function resolveFirstVote(room) {
   const voteCounts = new Map();
   room.votes.forEach((targetId, voterId) => {
     const voter = room.players.get(voterId);
-    if (!voter || room.mutedThisDay.has(voterId)) return;
+    if (!voter || room.mutedThisDay.has(voterId) || voter.role === ROLES.AVOCAT) return;
     if (targetId) voteCounts.set(targetId, (voteCounts.get(targetId) || 0) + 1);
   });
 
@@ -474,7 +392,6 @@ function resolveFirstVote(room) {
   room.defendingPlayerId = topPlayer;
   room.votes.clear();
 
-  // Start judge phase
   broadcast(room, {
     type: 'judge_phase',
     defendingPlayerId: topPlayer,
@@ -488,7 +405,6 @@ function resolveJudgeVote(room) {
   room.judgeVotes.forEach((vote, voterId) => {
     const voter = room.players.get(voterId);
     if (!voter) return;
-    // Critic = 4 votes, moderator = 3 votes
     let weight = 1;
     if (voter.role === ROLES.CRITIC) weight = 4;
     if (voterId === room.moderatorId) weight = 3;
@@ -499,19 +415,13 @@ function resolveJudgeVote(room) {
   const total = likes + dislikes;
   const eliminated = likes > dislikes;
 
-  // Update advocate rating
   if (room.advocateId) {
     const ratio = total > 0 ? dislikes / total : 0;
     const points = ratio * 10;
     const current = room.advocateRatings.get(room.advocateId) || 0;
     room.advocateRatings.set(room.advocateId, +(current + points).toFixed(2));
-
-    // Block advocate if too low
-    if (ratio < 0.1) {
-      room.advocateBlocked.set(room.advocateId, 2);
-    } else if (ratio < 0.4) {
-      room.advocateBlocked.set(room.advocateId, 1);
-    }
+    if (ratio < 0.1) room.advocateBlocked.set(room.advocateId, 2);
+    else if (ratio < 0.4) room.advocateBlocked.set(room.advocateId, 1);
   }
 
   if (eliminated && room.defendingPlayerId) {
@@ -552,10 +462,7 @@ wss.on('connection', (ws) => {
         rooms.set(code, room);
         roomCode = code;
         playerId = msg.playerId || require('crypto').randomUUID();
-        // Check for duplicate name
-        const existingWithSameName = Array.from(room.players.values()).find(p => p.name === msg.name);
-        const finalName = existingWithSameName ? msg.name + '_1' : msg.name;
-        const player = { id: playerId, name: finalName, role: null, alive: true, ws };
+        const player = { id: playerId, name: msg.name, role: null, alive: true, ws };
         room.players.set(playerId, player);
         room.moderatorId = playerId;
         sendTo(player, { type: 'room_created', code, playerId, players: getPublicPlayers(room) });
@@ -568,19 +475,33 @@ wss.on('connection', (ws) => {
         if (room.phase !== 'lobby') { ws.send(JSON.stringify({ type: 'error', message: 'joc_inceput' })); return; }
         if (room.players.size >= 31) { ws.send(JSON.stringify({ type: 'error', message: 'camera_plina' })); return; }
         roomCode = msg.code;
-        // Prevent duplicate connections - check if playerId already exists
+
+        // Reconnect by playerId
         if (msg.playerId && room.players.has(msg.playerId)) {
           playerId = msg.playerId;
           const existing = room.players.get(playerId);
           existing.ws = ws;
           sendTo(existing, { type: 'room_rejoined', code: roomCode, playerId, players: getPublicPlayers(room) });
+          broadcast(room, { type: 'player_joined', players: getPublicPlayers(room) }, playerId);
           return;
         }
+
+        // Reconnect by name (ghost fix)
+        const existingByName = Array.from(room.players.values()).find(p => p.name === msg.name && !p.ws);
+        if (existingByName) {
+          playerId = existingByName.id;
+          existingByName.ws = ws;
+          sendTo(existingByName, { type: 'room_rejoined', code: roomCode, playerId, players: getPublicPlayers(room) });
+          broadcast(room, { type: 'player_joined', players: getPublicPlayers(room) }, playerId);
+          return;
+        }
+
         playerId = msg.playerId || require('crypto').randomUUID();
-        // Deduplicate names
         let finalName = msg.name;
         const names = Array.from(room.players.values()).map(p => p.name);
-        if (names.includes(finalName)) finalName = finalName + '_' + Math.floor(Math.random() * 99);
+        let suffix = 2;
+        while (names.includes(finalName)) { finalName = msg.name + suffix; suffix++; }
+
         const player = { id: playerId, name: finalName, role: null, alive: true, ws };
         room.players.set(playerId, player);
         sendTo(player, { type: 'room_joined', code: roomCode, playerId, name: finalName, players: getPublicPlayers(room) });
@@ -592,7 +513,7 @@ wss.on('connection', (ws) => {
         const room = rooms.get(roomCode);
         if (!room || msg.playerId !== room.moderatorId) return;
         const gamePlayers = Array.from(room.players.values()).filter(p => p.id !== room.moderatorId);
-        if (gamePlayers.length < 15) {
+        if (gamePlayers.length < 13) {
           sendToId(room, room.moderatorId, { type: 'error', message: 'jucatori_insuficienti' });
           return;
         }
@@ -600,12 +521,20 @@ wss.on('connection', (ws) => {
         gamePlayers.forEach((player, i) => { player.role = roles[i]; player.alive = true; });
         room.phase = 'night';
         room.dayNumber = 1;
+
         gamePlayers.forEach(player => {
           const mafiaTeam = isMafia(player.role) ? getMafiaTeam(room) : null;
           sendTo(player, { type: 'game_started', role: player.role, mafiaTeam, players: getPublicPlayers(room) });
+          // Resend after 600ms to fix citizens stuck in lobby
+          setTimeout(() => {
+            if (player.ws && player.ws.readyState === WebSocket.OPEN)
+              sendTo(player, { type: 'game_started', role: player.role, mafiaTeam, players: getPublicPlayers(room) });
+          }, 600);
         });
         sendToId(room, room.moderatorId, { type: 'game_started', role: 'moderator', players: getPublicPlayers(room) });
-        setTimeout(() => startNight(room), 3000);
+
+        // Start night after 11s (10s role reveal + 1s buffer)
+        setTimeout(() => startNight(room), 11000);
         break;
       }
 
@@ -615,27 +544,25 @@ wss.on('connection', (ws) => {
         const player = room.players.get(playerId);
         if (!player || !player.alive) return;
 
-        const step = NIGHT_SEQUENCE[room.nightPhaseIndex];
-
         switch (msg.action) {
           case 'doctor_save':
-            if (player.role === ROLES.DOCTOR && step?.phase === 'doctor') {
+            if (player.role === ROLES.DOCTOR && room.nightPhase === 'doctor') {
               room.nightActions.set('doctor_saved', msg.targetId);
               sendTo(player, { type: 'night_action_confirmed' });
-              clearTimeout(room.nightTimer);
-              advanceNightSequence(room);
+              advanceNight(room);
             }
             break;
+
           case 'fisc_mute':
-            if (player.role === ROLES.FISC && step?.phase === 'fisc') {
+            if (player.role === ROLES.FISC && room.nightPhase === 'fisc') {
               room.fiscTargetId = msg.targetId;
               sendTo(player, { type: 'night_action_confirmed' });
-              clearTimeout(room.nightTimer);
-              advanceNightSequence(room);
+              advanceNight(room);
             }
             break;
+
           case 'critic_send_question':
-            if (player.role === ROLES.CRITIC && step?.phase === 'critic') {
+            if (player.role === ROLES.CRITIC && room.nightPhase === 'critic') {
               room.criticQuestion = {
                 question: msg.question,
                 correctAnswer: msg.correctAnswer,
@@ -643,60 +570,79 @@ wss.on('connection', (ws) => {
                 askedBy: playerId,
               };
               sendTo(player, { type: 'night_action_confirmed' });
-              clearTimeout(room.nightTimer);
-              startCriticAnswerTimer(room);
+              // Send question to target
+              const target = room.players.get(msg.targetId);
+              if (target) sendTo(target, { type: 'critic_question', question: msg.question });
             }
             break;
+
           case 'critic_answer':
             if (room.criticQuestion && msg.targetId === room.criticQuestion.targetId && !room.criticAnswered) {
-              room.criticAnswered = true;
               processCriticAnswer(room, playerId, msg.answer);
-              clearTimeout(room.nightTimer);
-              advanceNightSequence(room);
+              sendTo(player, { type: 'night_action_confirmed' });
+              // Advance critic phase after answer
+              if (room.nightPhase === 'critic') advanceNight(room);
             }
             break;
+
           case 'mafia_kill':
-            if (isMafia(player.role) && step?.phase === 'mafia') {
+            if (isMafia(player.role) && room.nightPhase === 'mafia') {
+              // Avocatii nu pot fi tinta mafiei
+              const killTarget = room.players.get(msg.targetId);
+              if (killTarget && killTarget.role === ROLES.AVOCAT) {
+                sendTo(player, { type: 'error', message: 'tinta_invalida' });
+                return;
+              }
               room.nightActions.set(`mafia_kill_${playerId}`, msg.targetId);
               sendTo(player, { type: 'night_action_confirmed' });
-              // Check if all mafia voted
+              // Check if all alive mafia voted
               const aliveMafia = Array.from(room.players.values()).filter(p => isMafia(p.role) && p.alive);
-              const mafiaVotes = aliveMafia.filter(p => room.nightActions.has(`mafia_kill_${p.id}`));
-              if (mafiaVotes.length >= aliveMafia.length) {
-                clearTimeout(room.nightTimer);
-                advanceNightSequence(room);
-              }
+              const voted = aliveMafia.filter(p => room.nightActions.has(`mafia_kill_${p.id}`));
+              if (voted.length >= aliveMafia.length) advanceNight(room);
             }
             break;
+
           case 'boschetar_visit':
-            if (player.role === ROLES.BOSCHETAR && step?.phase === 'boschetar') {
+            if (player.role === ROLES.BOSCHETAR && room.nightPhase === 'boschetar') {
               room.boschetarVisit = { vagrantId: playerId, visitedId: msg.targetId, sawVisitor: false };
               room.nightActions.set(`visit_${playerId}`, msg.targetId);
               sendTo(player, { type: 'night_action_confirmed' });
-              clearTimeout(room.nightTimer);
-              advanceNightSequence(room);
+              advanceNight(room); // This ends the night
             }
             break;
+
           case 'executor_write':
-            if (player.role === ROLES.EXECUTOR) {
+            // Executor can write at ANY point during the night
+            if (player.role === ROLES.EXECUTOR && !room.executorRequest) {
+              const execTarget = room.players.get(msg.targetId);
+              if (execTarget && execTarget.role === ROLES.AVOCAT) return; // can't target avocat
               room.executorRequest = { targetId: msg.targetId, message: msg.message, requesterId: playerId };
-              // Notify critic and moderator
               const criticP = Array.from(room.players.values()).find(p => p.role === ROLES.CRITIC && p.alive);
               const modP = room.players.get(room.moderatorId);
-              const notif = { type: 'executor_request', targetId: msg.targetId, targetName: room.players.get(msg.targetId)?.name, message: msg.message };
+              const notif = {
+                type: 'executor_request',
+                targetId: msg.targetId,
+                targetName: room.players.get(msg.targetId)?.name,
+                message: msg.message,
+              };
               if (criticP) sendTo(criticP, notif);
               if (modP) sendTo(modP, notif);
+              sendTo(player, { type: 'night_action_confirmed' });
             }
             break;
+
           case 'executor_accept':
-            if (player.role === ROLES.CRITIC) room.nightActions.set('executor_critic_accept', true);
-            if (playerId === room.moderatorId) room.nightActions.set('executor_mod_accept', true);
+            if ((player.role === ROLES.CRITIC || playerId === room.moderatorId) && room.executorRequest) {
+              room.executorAccepted = true;
+              sendTo(player, { type: 'executor_accepted_confirmed' });
+            }
             break;
+
           case 'executor_reject':
-            // just ignore
             break;
+
           case 'sebastian_action':
-            if (player.role === ROLES.SEBASTIAN && step?.phase === 'mafia') {
+            if (player.role === ROLES.SEBASTIAN && room.nightPhase === 'mafia') {
               room.nightActions.set('sebastian_target', { targetId: msg.targetId, forMafia: msg.forMafia });
             }
             break;
@@ -727,12 +673,15 @@ wss.on('connection', (ws) => {
         const room = rooms.get(roomCode);
         if (!room || room.phase !== 'day') return;
         const player = room.players.get(playerId);
-        // Avocatii nu pot vota
-        if (!player || !player.alive || room.mutedThisDay.has(playerId) || player.role === 'avocat') return;
+        // Avocatii nu voteaza
+        if (!player || !player.alive || room.mutedThisDay.has(playerId) || player.role === ROLES.AVOCAT) return;
+        // Avocatii nu pot fi votati
+        const voteTarget = room.players.get(msg.targetId);
+        if (voteTarget && voteTarget.role === ROLES.AVOCAT) return;
         room.votes.set(playerId, msg.targetId);
         broadcast(room, { type: 'vote_update', voterId: playerId, targetId: msg.targetId });
-        // Avocatii nu voteaza - nu sunt numarati la eligible
-        const eligible = Array.from(room.players.values()).filter(p => p.alive && !room.mutedThisDay.has(p.id) && p.role !== 'avocat');
+        const eligible = Array.from(room.players.values())
+          .filter(p => p.alive && !room.mutedThisDay.has(p.id) && p.role !== ROLES.AVOCAT && p.id !== room.moderatorId);
         if (room.votes.size >= eligible.length) resolveFirstVote(room);
         break;
       }
@@ -749,12 +698,16 @@ wss.on('connection', (ws) => {
         if (!room) return;
         const player = room.players.get(playerId);
         if (!player || player.role !== ROLES.AVOCAT || !player.alive) return;
-        if (room.advocateId) return; // already taken
+        if (room.advocateId) return;
         const blocked = room.advocateBlocked.get(playerId) || 0;
         if (blocked > 0) { sendTo(player, { type: 'error', message: 'avocat_blocat' }); return; }
         room.advocateId = playerId;
-        room.advocateMessage = msg.message || '';
-        broadcast(room, { type: 'advocate_defending', advocateName: player.name, message: room.advocateMessage, defendingPlayerId: room.defendingPlayerId });
+        broadcast(room, {
+          type: 'advocate_defending',
+          advocateName: player.name,
+          message: msg.message || '',
+          defendingPlayerId: room.defendingPlayerId,
+        });
         break;
       }
 
@@ -762,16 +715,12 @@ wss.on('connection', (ws) => {
         const room = rooms.get(roomCode);
         if (!room) return;
         const player = room.players.get(playerId);
-        // Moderator can vote in judge phase
         if (!player) return;
-        // Avocatii nu pot vota nici la judecata
-        if (playerId !== room.moderatorId && (!player.alive || room.mutedThisDay.has(playerId) || player.role === 'avocat')) return;
-        room.judgeVotes.set(playerId, msg.vote); // 'like' or 'dislike'
+        if (playerId !== room.moderatorId && (!player.alive || room.mutedThisDay.has(playerId) || player.role === ROLES.AVOCAT)) return;
+        room.judgeVotes.set(playerId, msg.vote);
         broadcast(room, { type: 'judge_vote_update', voterId: playerId, vote: msg.vote });
-        // Check if all eligible voted (alive non-muted + moderator)
-        // Avocatii nu voteaza la judecata
         const eligibleJudge = Array.from(room.players.values()).filter(p =>
-          ((p.alive && !room.mutedThisDay.has(p.id) && p.role !== 'avocat') || p.id === room.moderatorId)
+          (p.alive && !room.mutedThisDay.has(p.id) && p.role !== ROLES.AVOCAT) || p.id === room.moderatorId
         );
         if (room.judgeVotes.size >= eligibleJudge.length) resolveJudgeVote(room);
         break;
@@ -800,7 +749,6 @@ wss.on('connection', (ws) => {
       if (room) {
         const player = room.players.get(playerId);
         if (player) {
-          // Don't delete, just mark disconnected so rejoin works
           player.ws = null;
           if (room.phase === 'lobby') {
             room.players.delete(playerId);
@@ -815,5 +763,5 @@ wss.on('connection', (ws) => {
 
 const PORT = process.env.PORT || 3000;
 server.listen(PORT, () => {
-  console.log(`🎭 Mafia Literară v3 running on http://localhost:${PORT}`);
+  console.log(`🎭 Mafia Literară v3.2 running on http://localhost:${PORT}`);
 });
